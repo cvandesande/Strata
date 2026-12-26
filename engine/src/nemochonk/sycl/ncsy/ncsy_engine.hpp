@@ -120,7 +120,8 @@ struct Opts {
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
     double reserve_gib = 1.0;     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
-    double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
+    double uma_reserve_gib = 0;   // shared-memory GPU (iGPU): extra RAM kept for the system, from --vram-reserve-mib (added to the 8 GiB floor / STRATA_UMA_HEADROOM_GIB)
+    double vram_gib = 0;         // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)

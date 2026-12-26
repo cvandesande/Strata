@@ -87,6 +87,35 @@ static void repack_s4k(const uint8_t* src, int N, int K, uint8_t* dst) {
     for (auto& t : th) t.join();
 }
 
+// Shared-memory GPU (an iGPU: Arc B390 / 140V ...): the card has no memory of its own, so Level Zero's "free" figure is the PC's RAM and the pinned/pageable host
+// tiers draw from the same RAM. NCSY_UMA=1 / 0 forces it; otherwise the device's host_unified_memory aspect says. (Local patch for Panther Lake, not upstream.)
+static bool ncsy_is_uma(sycl::queue& q) {
+    if (const char* e = std::getenv("NCSY_UMA")) return e[0] == '1';
+    try {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        return q.get_device().get_info<sycl::info::device::host_unified_memory>();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    } catch (...) { return false; }
+}
+// RAM the OS can still give out, in GiB (Windows: GlobalMemoryStatusEx; Linux: MemAvailable).
+static double ncsy_host_avail_gib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) return static_cast<double>(ms.ullAvailPhys) / 1073741824.0;
+    return 8.0;
+#else
+    std::ifstream mi("/proc/meminfo"); std::string line;
+    while (std::getline(mi, line)) { std::istringstream iss(line); std::string key; uint64_t val = 0;
+        if ((iss >> key >> val) && key == "MemAvailable:") return static_cast<double>(val) / (1024.0 * 1024.0); }
+    return 8.0;
+#endif
+}
+
 void Engine::load(const Opts& op) {
     o = op;
     CH = o.chunk;
@@ -316,6 +345,22 @@ void Engine::load(const Opts& op) {
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
     if (o.vram_gib > 0) budget = std::min(budget, o.vram_gib - tracked_bytes / 1073741824.0);
+    // Shared-memory GPU: the device pool, the pinned tier and the pageable tier share the RAM the OS has left, less a floor for the system
+    // (8 GiB, STRATA_UMA_HEADROOM_GIB overrides, plus --vram-reserve-mib). The device pool takes at most half of that room; the host tiers get the rest.
+    const bool uma = ncsy_is_uma(q);
+    double uma_room = 1e9;
+    if (uma) {
+        double headroom = 8.0;
+        if (const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB")) headroom = std::max(0.0, std::atof(h));
+        headroom += o.uma_reserve_gib;
+        uma_room = std::max(0.0, ncsy_host_avail_gib() - headroom);
+        double pool_frac = 0.5;   // NCSY_UMA_POOL_FRAC: the share of the room the device pool may take (the rest is the pinned tier)
+        if (const char* f = std::getenv("NCSY_UMA_POOL_FRAC")) pool_frac = std::min(1.0, std::max(0.0, std::atof(f)));
+        const double dev_cap = uma_room * pool_frac;
+        if (budget > dev_cap) budget = dev_cap;
+        std::fprintf(stderr, "[ncsy] shared-memory GPU: %.2f GiB of RAM free, system headroom %.1f GiB -> %.2f GiB for experts (device pool at most %.2f GiB)\n",
+                     ncsy_host_avail_gib(), headroom, uma_room, dev_cap);
+    }
     std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB); expert pool budget %.2f GiB\n", fg, tracked_bytes / 1073741824.0, budget);
 
     // Traffic-density ordering (p_hit / slab_bytes): packs maximum hit mass per byte into VRAM, pinned RAM, and pageable RAM.
@@ -450,6 +495,11 @@ void Engine::load(const Opts& op) {
             const double total_host_budget = std::max(0.0, avail_gib - os_headroom);
             page_budget = std::max(0.0, total_host_budget - pinned_budget);
         }
+        if (uma) {   // the host tiers share the RAM with the device pool: keep inside the room the pool left
+            const double left = std::max(0.0, uma_room - pool_bytes / 1073741824.0);
+            pinned_budget = std::min(pinned_budget, left);
+            page_budget = std::min(page_budget, std::max(0.0, left - pinned_budget));
+        }
         if (std::getenv("NCSY_NO_PAGEABLE")) page_budget = 0.0;
         std::fprintf(stderr, "[ncsy] host expert tier budgets: pinned %.2f GiB, pageable %.2f GiB (OS headroom %.1f GiB)\n",
                      pinned_budget, page_budget, os_headroom);
@@ -457,6 +507,22 @@ void Engine::load(const Opts& op) {
         std::vector<int> order;
         for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) order.push_back(static_cast<int>(i));
         std::stable_sort(order.begin(), order.end(), density_cmp);
+
+        // Copy experts from the mapped pack into their host tier in batches. On a shared-memory GPU the mapped source pages stay in this process's working
+        // set (counted as in use, not available) until trimmed, so a big tier would hold the pack's pages AND its own copy: trim after every ~1 GiB.
+        auto copy_run = [&](const std::vector<std::pair<uint8_t*, int>>& todo) {
+            const size_t B = 512;
+            for (size_t s = 0; s < todo.size(); s += B) {
+                const size_t e = std::min(todo.size(), s + B);
+                pool->run(static_cast<int>(e - s), [&](int k) {
+                    const auto& t = todo[s + static_cast<size_t>(k)];
+                    std::memcpy(t.first, sec4 + ents[t.second].body_off, ents[t.second].body_bytes);
+                });
+#ifdef _WIN32
+                if (uma) K32EmptyWorkingSet(GetCurrentProcess());
+#endif
+            }
+        };
 
         size_t ord_pos = 0;
         if (pinned_budget > 0.1) {
@@ -482,9 +548,7 @@ void Engine::load(const Opts& op) {
                 ram_bytes += abb;
                 todo.push_back({exp_host[i], i});
             }
-            pool->run(static_cast<int>(todo.size()), [&](int k) {
-                std::memcpy(todo[k].first, sec4 + ents[todo[k].second].body_off, ents[todo[k].second].body_bytes);
-            });
+            copy_run(todo);
             n_ram = static_cast<int>(todo.size());
         }
         if (page_budget > 0.1 && ord_pos < order.size()) {
@@ -514,9 +578,7 @@ void Engine::load(const Opts& op) {
                 page_bytes += abb;
                 todo.push_back({exp_page[i], i});
             }
-            pool->run(static_cast<int>(todo.size()), [&](int k) {
-                std::memcpy(todo[k].first, sec4 + ents[todo[k].second].body_off, ents[todo[k].second].body_bytes);
-            });
+            copy_run(todo);
             n_page = static_cast<int>(todo.size());
         }
         // Shadow-back borrowable pp-pool tail VRAM experts in unused host RAM so CH_PP prefill has ZERO disk reads
@@ -554,9 +616,7 @@ void Engine::load(const Opts& op) {
                     sh_pin_bytes += abb;
                     todo.push_back({exp_host[i], i});
                 }
-                pool->run(static_cast<int>(todo.size()), [&](int k) {
-                    std::memcpy(todo[k].first, sec4 + ents[todo[k].second].body_off, ents[todo[k].second].body_bytes);
-                });
+                copy_run(todo);
                 sh_pin = static_cast<int>(todo.size());
             }
             if (pg_bud > page_bytes && tpos < tail_exps.size()) {
@@ -584,9 +644,7 @@ void Engine::load(const Opts& op) {
                     sh_pg_bytes += abb;
                     todo.push_back({exp_page[i], i});
                 }
-                pool->run(static_cast<int>(todo.size()), [&](int k) {
-                    std::memcpy(todo[k].first, sec4 + ents[todo[k].second].body_off, ents[todo[k].second].body_bytes);
-                });
+                copy_run(todo);
                 sh_pg = static_cast<int>(todo.size());
             }
             if (!tail_exps.empty()) {

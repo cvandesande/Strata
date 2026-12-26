@@ -526,6 +526,7 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--ram-gib") o.ram_gib = std::atof(nx().c_str());
         else if (a == "--vram-gib") o.vram_gib = std::atof(nx().c_str());
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
+        else if (a == "--vram-reserve-mib") o.uma_reserve_gib = std::atof(nx().c_str()) / 1024.0;
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
