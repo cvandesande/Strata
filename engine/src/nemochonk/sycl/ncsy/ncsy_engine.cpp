@@ -87,6 +87,59 @@ static void repack_s4k(const uint8_t* src, int N, int K, uint8_t* dst) {
     for (auto& t : th) t.join();
 }
 
+// Local experiment (NCSY_TRUNK_S4): requantize an S8_K matrix to the C_S4R layout at load. Same 64-weight groups; per group the 4-bit scale is the
+// group's max|w| / 7.5 (levels (q - 7.5) * eff, q = 0..15), then a small search over shrunk scales keeps the one with the lowest squared error.
+static void repack_s8k_to_s4r(const uint8_t* src, int N, int K, uint8_t* dst, int ncand) {
+    const int nsb = K >> 8;
+    const size_t halfK = static_cast<size_t>(K) >> 1;
+    uint8_t* wq = dst;
+    uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * halfK);
+    const int nth = static_cast<int>(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+    std::vector<std::thread> th;
+    for (int ti = 0; ti < nth; ++ti) {
+        th.emplace_back([=]() {
+            float r[64];
+            for (int n = ti; n < N; n += nth) {
+                for (int i = 0; i < nsb; ++i) {
+                    const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 262;
+                    const float D = rd_half(bp);
+                    const int8_t* q8 = reinterpret_cast<const int8_t*>(bp + 6);
+                    for (int g = 0; g < 4; ++g) {
+                        const float eff8 = D * div255(bp[2 + g]);
+                        float mx = 0.f;
+                        for (int j = 0; j < 64; ++j) { r[j] = static_cast<float>(q8[g * 64 + j]) * eff8; mx = std::max(mx, std::fabs(r[j])); }
+                        float best_eff = mx > 0.f ? mx / 7.5f : 1.0f, best_err = 1e30f;
+                        uint16_t best_h = 0;
+                        for (int c = 0; c < ncand; ++c) {
+                            const float eff = (mx > 0.f ? mx / 7.5f : 1.0f) * (1.0f - 0.04f * c);
+                            const sycl::half hh = static_cast<sycl::half>(0.5f * eff);   // the scale is stored as fp16 half-scale: use what the kernel will see
+                            const float e2 = 2.0f * static_cast<float>(hh);
+                            if (e2 <= 0.f) continue;
+                            const float inv = 1.0f / e2;
+                            float err = 0.f;
+                            for (int j = 0; j < 64; ++j) {
+                                const float qf = std::min(15.0f, std::max(0.0f, std::nearbyint(r[j] * inv + 7.5f)));
+                                const float d = (qf - 7.5f) * e2 - r[j];
+                                err += d * d;
+                            }
+                            if (err < best_err) { best_err = err; best_eff = e2; best_h = sycl::bit_cast<uint16_t>(hh); }
+                        }
+                        const float inv = best_eff > 0.f ? 1.0f / best_eff : 0.f;
+                        uint8_t* out = wq + static_cast<size_t>(n) * halfK + static_cast<size_t>(i) * 128 + g * 32;
+                        for (int j = 0; j < 32; ++j) {
+                            const int a = static_cast<int>(std::min(15.0f, std::max(0.0f, std::nearbyint(r[2 * j] * inv + 7.5f))));
+                            const int b = static_cast<int>(std::min(15.0f, std::max(0.0f, std::nearbyint(r[2 * j + 1] * inv + 7.5f))));
+                            out[j] = static_cast<uint8_t>(a | (b << 4));
+                        }
+                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = best_h;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+}
+
 // Shared-memory GPU (an iGPU: Arc B390 / 140V ...): the card has no memory of its own, so Level Zero's "free" figure is the PC's RAM and the pinned/pageable host
 // tiers draw from the same RAM. NCSY_UMA=1 / 0 forces it; otherwise the device's host_unified_memory aspect says. (Local patch for Panther Lake, not upstream.)
 static bool ncsy_is_uma(sycl::queue& q) {
@@ -184,9 +237,33 @@ void Engine::load(const Opts& op) {
     const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
     const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
     int n_s4r = 0;
+    // NCSY_TRUNK_S4=1: requantize the int8 trunk matrices to 4 bits at load, except names containing a NCSY_TRUNK_S4_SKIP entry (comma list, default "output.weight").
+    const bool trunk_s4 = std::getenv("NCSY_TRUNK_S4") && std::getenv("NCSY_TRUNK_S4")[0] == '1';
+    std::vector<std::string> s4_skip;
+    { std::string sk = std::getenv("NCSY_TRUNK_S4_SKIP") ? std::getenv("NCSY_TRUNK_S4_SKIP") : "output.weight";
+      std::stringstream ss(sk); std::string part; while (std::getline(ss, part, ',')) if (!part.empty()) s4_skip.push_back(part); }
+    const int s4_cand = std::getenv("NCSY_TRUNK_S4_CAND") ? std::max(1, std::atoi(std::getenv("NCSY_TRUNK_S4_CAND"))) : 5;
+    int n_s4_from_s8 = 0; double s4_saved = 0;
     for (auto& kv : tens) {
         Tensor& t = kv.second;
         if (kv.first == "tok_embeddings.weight" || t.rows <= 0 || (t.cols % 256) != 0) continue;
+        if (trunk_s4 && t.code == C_S8K) {
+            bool skip = false;
+            for (const auto& sk : s4_skip) if (kv.first.find(sk) != std::string::npos) skip = true;
+            if (const char* only = std::getenv("NCSY_TRUNK_S4_ONLY")) {   // comma list: when set, only names containing one of these are requantized
+                bool hit = false; std::stringstream so(only); std::string part;
+                while (std::getline(so, part, ',')) if (!part.empty() && kv.first.find(part) != std::string::npos) hit = true;
+                if (!hit) skip = true;
+            }
+            if (!skip) {
+                const double before = static_cast<double>(mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols)));
+                t.repack = true; t.s4_from_s8 = true; t.code = C_S4R;
+                t.bytes = mat_bytes(C_S4R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
+                s4_saved += before - static_cast<double>(t.bytes);
+                ++n_s4_from_s8;
+                continue;
+            }
+        }
         if (allow_s8r && t.code == C_S8K) {
             t.repack = true;
             t.code = C_S8R;
@@ -221,6 +298,7 @@ void Engine::load(const Opts& op) {
         if (t.repack) {
             tmp.resize(t.bytes);
             if (t.code == C_S8R) repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            else if (t.code == C_S4R && t.s4_from_s8) repack_s8k_to_s4r(t.host, t.rows, t.cols, tmp.data(), s4_cand);
             else if (t.code == C_S4R) repack_s4k(t.host, t.rows, t.cols, tmp.data());
             srcp = tmp.data();
         }
@@ -233,6 +311,24 @@ void Engine::load(const Opts& op) {
     }
     e8p = tens.at("sq.e8p_tables").dev;
     std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors, %d native S4_K)\n", total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
+    if (trunk_s4) std::fprintf(stderr, "[ncsy] trunk 4-bit experiment: %d matrices requantized from int8, %.2f GiB less than int8 (skip: %s)\n", n_s4_from_s8, s4_saved / 1073741824.0, std::getenv("NCSY_TRUNK_S4_SKIP") ? std::getenv("NCSY_TRUNK_S4_SKIP") : "output.weight");
+    if (std::getenv("NCSY_TRUNK_REPORT")) {   // which codecs the resident trunk is stored in (after repack)
+        std::map<int, std::pair<int, double>> by_code;
+        std::vector<std::pair<double, std::string>> big;
+        for (auto& kv : tens) {
+            if (kv.first == "tok_embeddings.weight" || (kv.second.code == 21 && kv.first != "sq.e8p_tables")) continue;
+            auto& e = by_code[kv.second.code]; e.first++; e.second += kv.second.bytes / 1073741824.0;
+            big.push_back({kv.second.bytes / 1073741824.0, kv.first + " code " + std::to_string(kv.second.code)});
+        }
+        for (auto& kv : by_code) std::fprintf(stderr, "[ncsy] trunk codec %d: %d tensors, %.3f GiB\n", kv.first, kv.second.first, kv.second.second);
+        std::map<std::string, std::pair<int, double>> by_class;   // "layers.N.attention.wo.weight" -> "layers.N.attention.wo.weight" with the digits replaced by N
+        for (auto& b : big) {
+            std::string nm = b.second.substr(0, b.second.rfind(" code ")), cl;
+            for (size_t i = 0; i < nm.size(); ++i) { if (std::isdigit(static_cast<unsigned char>(nm[i]))) { cl += 'N'; while (i + 1 < nm.size() && std::isdigit(static_cast<unsigned char>(nm[i + 1]))) ++i; } else cl += nm[i]; }
+            auto& e = by_class[cl + b.second.substr(b.second.rfind(" code "))]; e.first++; e.second += b.first;
+        }
+        for (auto& kv : by_class) std::fprintf(stderr, "[ncsy] trunk class %-60s x%-3d %.3f GiB\n", kv.first.c_str(), kv.second.first, kv.second.second);
+    }
 
     no_xmx = std::getenv("NCSY_NO_XMX") != nullptr;
     i8pf = std::getenv("NCSY_NO_I8PF") == nullptr;  // int8 XMX prefill is the default; NCSY_NO_I8PF=1 selects the fp16 XMX path

@@ -68,6 +68,7 @@ struct Tensor {
     uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
     bool fwht = false;
     bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
+    bool s4_from_s8 = false;  // local experiment (NCSY_TRUNK_S4): an S8_K matrix requantized to C_S4R at load
     const uint8_t* host = nullptr;
     uint8_t* dev = nullptr;
 };
