@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 HISTORY = 60
 # A GP100 (Pascal) reports PCIe traffic of just under 200 GiB/s now and then, even idle: 2^22 KB in NVML's 20 ms window,
@@ -1657,6 +1658,109 @@ class _IntelWin:
         return out
 
 
+class _ZesCounter(ctypes.Structure):    # zes_power_energy_counter_t (uJ, us) and zes_engine_stats_t (active us, us)
+    _fields_ = [("value", ctypes.c_uint64), ("timestamp", ctypes.c_uint64)]
+
+
+class _PdhValue(ctypes.Structure):       # PDH_FMT_COUNTERVALUE with the 64-bit member
+    _fields_ = [("status", ctypes.c_uint32), ("value", ctypes.c_longlong)]
+
+
+class _IntelWinMonitor(_IntelWin):
+    """The Monitor's reader for a shared-memory Intel GPU on Windows. DXGI's QueryVideoMemoryInfo counts the calling process
+    only, so _IntelWin shows 0 in use while the engine holds the memory: the adapter's system-wide use comes from Windows'
+    "GPU Adapter Memory" performance counter here. Load and power come from Level Zero sysman (ze_loader.dll, installed with
+    the driver), each between two readings. Only the Monitor uses it: the memory planning keeps _IntelWin's figures.
+    A reading no source gives is None, never a zero. No temperature: the B390 reports no sensor."""
+
+    def __init__(self, index=0):
+        super().__init__(index)
+        self._pdh = self._query = self._counter = None
+        self._ze, self._engines, self._power, self._prev = None, [], None, {}
+        if self.ok() and self.unified:
+            self._open_memory_counter()
+            self._open_sysman()
+
+    def _open_memory_counter(self):
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            query, counter = ctypes.c_void_p(), ctypes.c_void_p()
+            low, high = self._luid
+            name = "\\GPU Adapter Memory(luid_0x%08X_0x%08X_phys_0)\\Shared Usage" % (high & 0xFFFFFFFF, low)
+            if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
+                return
+            if pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(name), None, ctypes.byref(counter)) != 0:
+                pdh.PdhCloseQuery(query)
+                return
+            self._pdh, self._query, self._counter = pdh, query, counter
+        except (OSError, AttributeError):
+            pass
+
+    def _memory_used(self):
+        if self._pdh is None or self._pdh.PdhCollectQueryData(self._query) != 0:
+            return None
+        v = _PdhValue()
+        if self._pdh.PdhGetFormattedCounterValue(self._counter, 0x400, None, ctypes.byref(v)) != 0:   # PDH_FMT_LARGE
+            return None
+        return int(v.value) if v.status in (0, 1) else None
+
+    @staticmethod
+    def _handles(fn, parent):
+        n = ctypes.c_uint32(0)
+        if fn(ctypes.c_void_p(parent), ctypes.byref(n), None) != 0 or not n.value:
+            return []
+        out = (ctypes.c_void_p * n.value)()
+        return list(out) if fn(ctypes.c_void_p(parent), ctypes.byref(n), out) == 0 else []
+
+    def _open_sysman(self):
+        try:
+            ze = ctypes.CDLL("ze_loader.dll")
+            if ze.zesInit(ctypes.c_uint32(0)) != 0:
+                return
+            n = ctypes.c_uint32(0)
+            if ze.zesDriverGet(ctypes.byref(n), None) != 0 or not n.value:
+                return
+            drivers = (ctypes.c_void_p * n.value)()
+            ze.zesDriverGet(ctypes.byref(n), drivers)
+            # the integrated Intel GPU: with more than one there is no telling which is ours, so no reading
+            found = [d for drv in drivers for d in self._handles(ze.zesDeviceGet, drv)
+                     if _Zes.integrated(types.SimpleNamespace(lib=ze, dev=ctypes.c_void_p(d)))]
+            if len(found) != 1:
+                return
+            self._ze = ze
+            self._engines = self._handles(ze.zesDeviceEnumEngineGroups, found[0])
+            power = self._handles(ze.zesDeviceEnumPowerDomains, found[0])
+            self._power = power[0] if power else None
+        except (OSError, AttributeError, TypeError):
+            self._ze, self._engines, self._power = None, [], None
+
+    def _rate(self, fn, handle):
+        """The counter's growth per microsecond since the previous reading; None the first time or when it did not move on."""
+        now = _ZesCounter()
+        if fn(ctypes.c_void_p(handle), ctypes.byref(now)) != 0:
+            return None
+        prev, self._prev[handle] = self._prev.get(handle), (now.value, now.timestamp)
+        if prev is None or now.timestamp <= prev[1] or now.value < prev[0]:
+            return None
+        return (now.value - prev[0]) / (now.timestamp - prev[1])
+
+    def read(self):
+        out = super().read()
+        if not (self.ok() and self.unified):
+            return out
+        used = self._memory_used()
+        if used is not None:
+            out["mem_used"] = used
+        if self._ze is not None:
+            busy = [r for r in (self._rate(self._ze.zesEngineGetActivity, e) for e in self._engines) if r is not None]
+            if busy:
+                out["util"] = int(round(max(0.0, min(1.0, max(busy))) * 100))
+            if self._power is not None:
+                watts = self._rate(self._ze.zesPowerGetEnergyCounter, self._power)     # uJ per us = W
+                out["power"] = round(watts, 1) if watts is not None else None
+        return out
+
+
 def gpu_reader(index=0, amd=False):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
@@ -1692,6 +1796,8 @@ def monitor_reader(index=0, amd=False, hip_names=None):
             g.attach_sensors(sensors)
     if amd and os.name == "nt" and not g.ok():
         return _AmdWin(index, hip_names)
+    if isinstance(g, _IntelWin) and g.unified:
+        return _IntelWinMonitor(index)
     return g
 
 
