@@ -1671,36 +1671,50 @@ class _IntelWinMonitor(_IntelWin):
     only, so _IntelWin shows 0 in use while the engine holds the memory: the adapter's system-wide use comes from Windows'
     "GPU Adapter Memory" performance counter here. Load and power come from Level Zero sysman (ze_loader.dll, installed with
     the driver), each between two readings. Only the Monitor uses it: the memory planning keeps _IntelWin's figures.
-    A reading no source gives is None, never a zero. No temperature: the B390 reports no sensor."""
+    A reading no source gives is None, never a zero.
+    Temperature: the B390 reports no GPU sensor. STRATA_GPU_TEMP_ZONE names a Windows thermal zone to show instead ("tz00"
+    on the laptop this was tried on). It is the whole chip's temperature, so CPU load raises it too, and which zone that is
+    differs between computers: unset, there is no temperature."""
 
     def __init__(self, index=0):
         super().__init__(index)
-        self._pdh = self._query = self._counter = None
+        self._memory = None
         self._ze, self._engines, self._power, self._prev = None, [], None, {}
+        self._zone = None
         if self.ok() and self.unified:
-            self._open_memory_counter()
+            low, high = self._luid
+            self._memory = self._open_counter(
+                "\\GPU Adapter Memory(luid_0x%08X_0x%08X_phys_0)\\Shared Usage" % (high & 0xFFFFFFFF, low))
+            zone = os.environ.get("STRATA_GPU_TEMP_ZONE", "").strip()
+            if zone:
+                if "." not in zone:
+                    zone = "\\_TZ." + zone.upper()
+                self._zone = self._open_counter("\\Thermal Zone Information(%s)\\High Precision Temperature" % zone)
             self._open_sysman()
 
-    def _open_memory_counter(self):
+    def _open_counter(self, path):
+        """A (pdh, query, counter) for one performance counter, or None when Windows has no such counter."""
         try:
             pdh = ctypes.WinDLL("pdh")
             query, counter = ctypes.c_void_p(), ctypes.c_void_p()
-            low, high = self._luid
-            name = "\\GPU Adapter Memory(luid_0x%08X_0x%08X_phys_0)\\Shared Usage" % (high & 0xFFFFFFFF, low)
             if pdh.PdhOpenQueryW(None, None, ctypes.byref(query)) != 0:
-                return
-            if pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(name), None, ctypes.byref(counter)) != 0:
+                return None
+            if pdh.PdhAddEnglishCounterW(query, ctypes.c_wchar_p(path), None, ctypes.byref(counter)) != 0:
                 pdh.PdhCloseQuery(query)
-                return
-            self._pdh, self._query, self._counter = pdh, query, counter
+                return None
+            return pdh, query, counter
         except (OSError, AttributeError):
-            pass
+            return None
 
-    def _memory_used(self):
-        if self._pdh is None or self._pdh.PdhCollectQueryData(self._query) != 0:
+    @staticmethod
+    def _counter_value(opened):
+        if opened is None:
+            return None
+        pdh, query, counter = opened
+        if pdh.PdhCollectQueryData(query) != 0:
             return None
         v = _PdhValue()
-        if self._pdh.PdhGetFormattedCounterValue(self._counter, 0x400, None, ctypes.byref(v)) != 0:   # PDH_FMT_LARGE
+        if pdh.PdhGetFormattedCounterValue(counter, 0x400, None, ctypes.byref(v)) != 0:   # PDH_FMT_LARGE
             return None
         return int(v.value) if v.status in (0, 1) else None
 
@@ -1748,9 +1762,12 @@ class _IntelWinMonitor(_IntelWin):
         out = super().read()
         if not (self.ok() and self.unified):
             return out
-        used = self._memory_used()
+        used = self._counter_value(self._memory)
         if used is not None:
             out["mem_used"] = used
+        tenths = self._counter_value(self._zone)                                    # tenths of a kelvin
+        if tenths is not None and 2730 < tenths < 4230:
+            out["temp"] = round(tenths / 10 - 273.15, 1)
         if self._ze is not None:
             busy = [r for r in (self._rate(self._ze.zesEngineGetActivity, e) for e in self._engines) if r is not None]
             if busy:
